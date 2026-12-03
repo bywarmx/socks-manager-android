@@ -131,4 +131,22 @@ class CoreEngineTests {
         assertTrue(exported.contains("proxy-groups:"))
         assertTrue(exported.contains("rules:"))
     }
+
+    @Test
+    fun parseBundledDemoVlessExampleUri() {
+        val demoUri = "vless://00000000-0000-0000-0000-000000000000@vpn.ejemplo.com:443?encryption=none&security=tls&sni=vpn.ejemplo.com&fp=chrome&type=ws&host=cdn.ejemplo.com&path=%2Fws#Ejemplo-VLESS"
+        val p = XrayParser.parseXrayUri(demoUri)
+        assertEquals("vless", p.proto)
+        assertEquals("vpn.ejemplo.com", p.host)
+        assertEquals(443, p.port)
+        assertEquals("ws", p.network)
+        assertEquals("tls", p.security)
+        assertEquals("Ejemplo-VLESS", p.name)
+        val cfg = XrayParser.buildXrayTunnelConfig(
+            JSONObject().put("listen_host", "127.0.0.1").put("listen_port", 1080).put("uri", demoUri),
+            fetchCert = false
+        )
+        assertEquals(1080, cfg.getJSONArray("inbounds").getJSONObject(0).getInt("port"))
+        assertEquals("vless", cfg.getJSONArray("outbounds").getJSONObject(0).getString("protocol"))
+    }
 }

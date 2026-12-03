@@ -11,8 +11,8 @@ android {
         applicationId = "com.bywzero.openclash"
         minSdk = 26
         targetSdk = 34
-        versionCode = 140
-        versionName = "1.4.0-android"
+        versionCode = 152
+        versionName = "1.5.2-android"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

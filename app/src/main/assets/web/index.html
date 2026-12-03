@@ -1102,6 +1102,7 @@
           <textarea id="f-uri" rows="5" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre&#10;o pega directamente tu JSON completo / outbound JSON de VLESS o Xray" oninput="onUriInput()" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"></textarea>
           <div class="preset-row">
             <span class="preset" onclick="formatXrayJsonField()">Formatear JSON</span>
+            <span class="preset" onclick="insertXrayUriExample()">Ejemplo VLESS URI</span>
             <span class="preset" onclick="insertXrayJsonExample()">Ejemplo VLESS JSON</span>
           </div>
         </div>
@@ -2676,6 +2677,13 @@ function formatXrayJsonField() {
   }
 }
 
+function insertXrayUriExample() {
+  const el = document.getElementById('f-uri');
+  if (el.value.trim() && !confirm('¿Reemplazar el contenido actual con un enlace VLESS URI de ejemplo?')) return;
+  el.value = 'vless://00000000-0000-0000-0000-000000000000@vpn.ejemplo.com:443?encryption=none&security=tls&sni=vpn.ejemplo.com&fp=chrome&type=ws&host=cdn.ejemplo.com&path=%2Fws#Ejemplo-VLESS';
+  onUriInput();
+}
+
 function insertXrayJsonExample() {
   const el = document.getElementById('f-uri');
   if (el.value.trim() && !confirm('¿Reemplazar el contenido actual con una plantilla VLESS JSON de ejemplo?')) return;
@@ -2749,15 +2757,18 @@ function openFormModal(id = '') {
       setTunnelType('ssh', true);
     }
   } else {
-    document.getElementById('form-title').textContent = 'Nuevo Túnel SOCKS5';
+    document.getElementById('form-title').textContent = 'Nuevo Servidor (VLESS / SSH)';
     document.getElementById('f-ssh-port').value = 22;
     document.getElementById('f-listen-host').value = '127.0.0.1';
-    document.getElementById('f-listen-port').value = 1080 + tunnelsCache.length;
+    const usedPorts = new Set((tunnelsCache || []).map(x => Number(x.listen_port)));
+    let nextPort = 1080;
+    while (usedPorts.has(nextPort) && nextPort < 65535) nextPort++;
+    document.getElementById('f-listen-port').value = nextPort;
     document.getElementById('pass-hint').textContent = '*';
     document.getElementById('uri-hint').textContent = '*';
     document.getElementById('f-auto').checked = true;
     setSshPassVis(false);
-    setTunnelType('ssh', false);
+    setTunnelType('xray', false);
   }
   openModal('form-modal');
 }

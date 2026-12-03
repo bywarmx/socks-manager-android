@@ -12,6 +12,7 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Base64
@@ -29,10 +30,17 @@ class ClashBridgeServer(private val engine: CoreEngine) {
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var activePort: Int = 9090
 
+    private data class ConnWsSession(
+        val startLogTime: LocalDateTime = LocalDateTime.now(),
+        var baseUpTotal: Long = -1L,
+        var baseDownTotal: Long = -1L
+    )
+
     companion object {
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private val LOG_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
         private val CONN_RE = Regex(
-            """^\[\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})]\s+ROUTER:\s+.*?from\s+(tcp|udp):([^:\s]+):(\d+)\s+accepted\s+(tcp|udp):([^\s\[]+)(?:\s+\[([^\]]*)])?""",
+            """^\[(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})]\s+ROUTER:\s+.*?from\s+(tcp|udp):([^:\s]+):(\d+)\s+accepted\s+(tcp|udp):([^\s\[]+)(?:\s+\[([^\]]*)])?""",
             RegexOption.IGNORE_CASE
         )
     }
@@ -601,29 +609,40 @@ class ClashBridgeServer(private val engine: CoreEngine) {
         return bytes.joinToString("") { "%02x".format(it) }.take(16)
     }
 
-    private fun buildConnectionsPayload(): JSONObject {
+    private fun buildConnectionsPayload(session: ConnWsSession? = null): JSONObject {
         val store = engine.store
         val router = store.loadRouterConfig()
         val rt = engine.getRouterRuntime(router)
         val tunnels = store.loadTunnels()
         val tById = tunnels.associateBy { it.optString("id") }
-        val upTotal = rt.optLong("up_total", 0L)
-        val downTotal = rt.optLong("down_total", 0L)
+        var upTotal = rt.optLong("up_total", 0L)
+        var downTotal = rt.optLong("down_total", 0L)
+
+        if (session != null) {
+            if (session.baseUpTotal < 0L) session.baseUpTotal = upTotal
+            if (session.baseDownTotal < 0L) session.baseDownTotal = downTotal
+            upTotal = (upTotal - session.baseUpTotal).coerceAtLeast(0L)
+            downTotal = (downTotal - session.baseDownTotal).coerceAtLeast(0L)
+        }
 
         val logs = store.readTunnelLogs(RouterConfigEngine.ROUTER_ID, 250)
         val conns = mutableListOf<JSONObject>()
-        val today = OffsetDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
         val offset = OffsetDateTime.now().offset.toString()
 
         for ((idx, line) in logs.withIndex()) {
             val m = CONN_RE.find(line) ?: continue
-            val tsTime = m.groupValues[1]
-            val srcProto = m.groupValues[2].lowercase()
-            val srcIp = m.groupValues[3]
-            val srcPort = m.groupValues[4]
-            val dstProto = m.groupValues[5].lowercase()
-            val dst = m.groupValues[6]
-            val routeTagRaw = m.groupValues[7]
+            val tsDate = m.groupValues[1]
+            val tsTime = m.groupValues[2]
+            if (session != null) {
+                val lineDt = runCatching { LocalDateTime.parse("$tsDate $tsTime", LOG_DT_FMT) }.getOrNull()
+                if (lineDt == null || lineDt.isBefore(session.startLogTime)) continue
+            }
+            val srcProto = m.groupValues[3].lowercase()
+            val srcIp = m.groupValues[4]
+            val srcPort = m.groupValues[5]
+            val dstProto = m.groupValues[6].lowercase()
+            val dst = m.groupValues[7]
+            val routeTagRaw = m.groupValues[8]
             val routeTag = if ("->" in routeTagRaw) routeTagRaw.substringAfterLast("->").trim() else routeTagRaw.trim()
 
             var host = dst
@@ -645,9 +664,20 @@ class ClashBridgeServer(private val engine: CoreEngine) {
                 }
                 else -> listOf(routeTag)
             }
-            val startIso = "${today}T$tsTime$offset"
-            val cid = md5Hex("$idx|$tsTime|$srcIp:$srcPort|$host:$port|$routeTag")
+            val startIso = "${tsDate}T$tsTime$offset"
+            val cid = md5Hex("$idx|$tsDate $tsTime|$srcIp:$srcPort|$host:$port|$routeTag")
             val isIpHost = RouterConfigEngine.isIpLiteral(host)
+            val scheme = if (port == "80" || port == "8080") "http" else "https"
+            val matchedRule = RouterConfigEngine.matchRouterRule(router, "$scheme://$host:$port")
+            val ruleType = if (matchedRule.optBoolean("matched")) {
+                when (matchedRule.optString("match_type")) {
+                    "ip" -> "IPCIDR"
+                    "full" -> "Domain"
+                    "keyword" -> "DomainKeyword"
+                    else -> "DomainSuffix"
+                }
+            } else "Match"
+            val rulePayload = matchedRule.optString("rule_name").ifBlank { chain.firstOrNull() ?: "DIRECT" }
 
             conns.add(JSONObject()
                 .put("id", cid)
@@ -660,6 +690,7 @@ class ClashBridgeServer(private val engine: CoreEngine) {
                     .put("destinationPort", port)
                     .put("host", if (isIpHost) "" else host)
                     .put("dnsMode", "normal")
+                    .put("process", "xray-router")
                     .put("processPath", "")
                     .put("specialProxy", "")
                     .put("remoteDestination", "$host:$port"))
@@ -667,8 +698,8 @@ class ClashBridgeServer(private val engine: CoreEngine) {
                 .put("download", 0)
                 .put("start", startIso)
                 .put("chains", JSONArray(chain))
-                .put("rule", "Match")
-                .put("rulePayload", chain.firstOrNull() ?: "DIRECT"))
+                .put("rule", ruleType)
+                .put("rulePayload", rulePayload))
         }
 
         val recent = conns.asReversed().take(80)
@@ -749,6 +780,7 @@ class ClashBridgeServer(private val engine: CoreEngine) {
         reader.start()
 
         var sentLogCount = -1
+        val connSession = ConnWsSession()
         while (running.get() && wsOpen.get() && !sock.isClosed) {
             try {
                 when (path) {
@@ -767,7 +799,7 @@ class ClashBridgeServer(private val engine: CoreEngine) {
                         synchronized(out) { sendWsFrame(out, 0x01, msg.toByteArray(StandardCharsets.UTF_8)) }
                     }
                     "/connections" -> {
-                        val msg = buildConnectionsPayload().toString()
+                        val msg = buildConnectionsPayload(connSession).toString()
                         synchronized(out) { sendWsFrame(out, 0x01, msg.toByteArray(StandardCharsets.UTF_8)) }
                     }
                     "/logs" -> {

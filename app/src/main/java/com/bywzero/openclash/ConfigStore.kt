@@ -48,13 +48,35 @@ class ConfigStore(private val context: Context) {
     }
 
     private fun ensureDefaults() {
+        var firstInit = false
         synchronized(lock) {
             if (!tunnelsFile.exists()) {
-                tunnelsFile.writeText("[]", StandardCharsets.UTF_8)
+                val now = OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                val demoUri = "vless://00000000-0000-0000-0000-000000000000@vpn.ejemplo.com:443?encryption=none&security=tls&sni=vpn.ejemplo.com&fp=chrome&type=ws&host=cdn.ejemplo.com&path=%2Fws#Ejemplo-VLESS"
+                val demoTunnel = JSONObject()
+                    .put("id", "tun-vless-demo")
+                    .put("type", "xray")
+                    .put("name", "Ejemplo VLESS (Editar con tu nodo)")
+                    .put("listen_host", "127.0.0.1")
+                    .put("listen_port", 1080)
+                    .put("auto_reconnect", true)
+                    .put("desired_state", "stopped")
+                    .put("uri", demoUri)
+                    .put("proto", "vless")
+                    .put("remote_label", "vpn.ejemplo.com:443")
+                    .put("notes", "Servidor VLESS de ejemplo precargado. Toca Editar y pega tu enlace vless://... o JSON de Xray real.")
+                    .put("created_at", now)
+                    .put("updated_at", now)
+                tunnelsFile.writeText(JSONArray().put(demoTunnel).toString(2), StandardCharsets.UTF_8)
+                firstInit = true
             }
             if (!routerFile.exists()) {
                 routerFile.writeText(RouterConfigEngine.defaultRouterConfig().toString(2), StandardCharsets.UTF_8)
+                firstInit = true
             }
+        }
+        if (firstInit) {
+            runCatching { applyReyreProfile("reyre-s") }
         }
     }
 
@@ -295,13 +317,32 @@ class ConfigStore(private val context: Context) {
         }
         tunnels.add(saved)
         writeTunnels(tunnels)
-        if (tunnels.size == 1) {
-            val curRouter = loadRouterConfig()
-            val prof = curRouter.optString("active_profile", "reyre-s")
-            val grpLen = curRouter.optJSONArray("groups")?.length() ?: 0
-            if (prof in setOf("reyre-s", "reyre-k") && grpLen == 0) {
-                runCatching { applyReyreProfile(prof) }
+        val curRouter = loadRouterConfig()
+        val prof = curRouter.optString("active_profile", "reyre-s")
+        val groups = curRouter.optJSONArray("groups") ?: JSONArray()
+        if (tunnels.size == 1 && prof in setOf("reyre-s", "reyre-k") && groups.length() == 0) {
+            runCatching { applyReyreProfile(prof) }
+        } else if (groups.length() > 0) {
+            var groupsUpdated = false
+            val onlyDemoBefore = tunnels.count { it.optString("id") != id && it.optString("id") != "tun-vless-demo" } == 0
+            for (gi in 0 until groups.length()) {
+                val g = groups.optJSONObject(gi) ?: continue
+                val gid = g.optString("id")
+                if (gid in setOf("grp-reyre-failover", "grp-reyre-dualnet")) {
+                    val mem = g.optJSONArray("members") ?: JSONArray()
+                    val list = (0 until mem.length()).map { mem.optString(it) }.toMutableList()
+                    if (id !in list) {
+                        if (onlyDemoBefore && gid == "grp-reyre-failover") {
+                            list.add(0, id)
+                        } else {
+                            list.add(id)
+                        }
+                        g.put("members", JSONArray(list))
+                        groupsUpdated = true
+                    }
+                }
             }
+            if (groupsUpdated) writeRouterConfig(curRouter)
         }
         saved
     }
